@@ -44,11 +44,20 @@ at 140, 980 and 3500 Hz with Q values of 0.8, 0.7 and 1.0. The separate feature
 list also enables gesture customization and low latency. `ultraBassType: 5`
 alone does not establish compatibility with the package's Enhanced Bass commands.
 
-The profile enables GATT over BR/EDR and names the iAP2 protocol
-`com.napkin.protocol`. Essential's Android BLE connector uses the same `FD90`
-service UUID as this package. Its newer firmware entries enable BLE
-authentication starting at `1.0.1.39`. Essential's BLE path gates commands on
-authentication and handles the charging case separately.
+Essential's Android earphone connection entry point opens a classic SPP socket.
+The Android package also has a separate LE GATT connector that defaults to
+service `FD90` and notification characteristic
+`CA235943-1810-45E6-8326-FC8CA3BC45CE`. The B191 profile enables GATT over
+BR/EDR and CTKD. It also names the iAP2 protocol `com.napkin.protocol`.
+The Android entry point and profile do not establish which route is available on
+Apple platforms.
+
+Essential can request firmware version (`0xC042`) before deciding whether to
+authenticate the BLE path. B191 enables that check starting at firmware
+`1.0.1.39`. Essential also manages a separate BLE link for the charging case
+and can use the case firmware when the earbud version is unavailable. The
+ordinary earbud status refresh reads the serial number (`0xC006`), but its
+ordering relative to BLE authentication is unverified.
 
 ## Implemented Audio Controls
 
@@ -76,6 +85,12 @@ B191-specific settings and write path are verified.
 ## Connection Status
 
 `Device.connect(to:)` attempts the standard Core Bluetooth handshake for Ear (note).
+The device can also be discovered via `FD90` on an existing system connection,
+including GATT over BR/EDR when Core Bluetooth exposes it. For Ear (note), the
+library prefers the notification UUID used by Essential on `FD90` when present.
+It uses Core Bluetooth's ready callback for characteristics that only support
+writes without a response.
+
 The package does not implement Essential's BLE authentication, so setup may fail
 on firmware that requires it. Hardware response tests remain skipped until
 captures are available.

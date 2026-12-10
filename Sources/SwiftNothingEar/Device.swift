@@ -103,6 +103,7 @@ public final class Device: NSObject {
     // Fast Pair service UUID for discovering Nothing devices
     private let fastPairUUID = CBUUID(string: "FE2C")
     private let controlServiceUUID = CBUUID(string: "FD90")
+    private let earNoteNotifyUUID = CBUUID(string: "CA235943-1810-45E6-8326-FC8CA3BC45CE")
 
     // Standard BLE services to filter out when looking for proprietary service
     private let standardServices: Set<String> = [
@@ -123,6 +124,7 @@ public final class Device: NSObject {
 
     // Known proprietary services from Nothing/CMF devices, prioritised when scoring
     private let preferredProprietaryServices: [String: Int] = [
+        "FD90": 300,
         "0000FD90-0000-1000-8000-00805F9B34FB": 300 // Nothing Ear / CMF control service
     ]
 
@@ -141,6 +143,7 @@ public final class Device: NSObject {
     private var proprietaryService: CBService?
     private var writeCharacteristic: CBCharacteristic?
     private var notifyCharacteristic: CBCharacteristic?
+    private var queuedWritesWithoutResponse: [Data] = []
 
     // Service discovery state
     private var candidateServices: [CBService] = []
@@ -206,7 +209,7 @@ extension Device {
 
         connectionStatus = .scanning
         #if os(iOS)
-        // Paired speakers can expose GATT over BR/EDR without an LE advertisement.
+        // Paired devices can expose GATT over BR/EDR without an LE advertisement.
         centralManager.registerForConnectionEvents(options: [.serviceUUIDs: [controlServiceUUID]])
         #endif
         centralManager.scanForPeripherals(withServices: [fastPairUUID, controlServiceUUID])
@@ -222,11 +225,11 @@ extension Device {
 
     @discardableResult
     public func checkAndConnectToExistingDevices() -> Bool {
-        // Speakers may expose the control service on an existing audio connection.
-        let pairedSpeakers = centralManager.retrieveConnectedPeripherals(withServices: [controlServiceUUID])
-            .filter { DeviceModel.getModel(for: $0.name ?? "", serialNumber: "")?.isSpeaker == true }
+        // Recognized dual-mode models may expose FD90 on a system connection.
+        let connectedControlDevices = centralManager.retrieveConnectedPeripherals(withServices: [controlServiceUUID])
+            .filter { Self.canDiscoverViaConnectedControlService(name: $0.name) }
         let connectedPeripherals = centralManager.retrieveConnectedPeripherals(withServices: [fastPairUUID])
-            + pairedSpeakers
+            + connectedControlDevices
 
         guard let peripheral = connectedPeripherals.first else {
             return false
@@ -245,6 +248,11 @@ extension Device {
         connect(to: peripheral)
 
         return true
+    }
+
+    static func canDiscoverViaConnectedControlService(name: String?) -> Bool {
+        guard let name, let model = DeviceModel.getModel(for: name, serialNumber: "") else { return false }
+        return model == .earNote || model.isSpeaker
     }
 
     public func connect(to peripheral: CBPeripheral) {
@@ -577,6 +585,7 @@ extension Device {
         proprietaryService = nil
         writeCharacteristic = nil
         notifyCharacteristic = nil
+        queuedWritesWithoutResponse.removeAll()
         candidateServices.removeAll()
         servicesToCheck = 0
         servicesChecked = 0
@@ -1001,15 +1010,56 @@ extension Device {
     private func sendRequest(_ request: BluetoothRequest) {
         guard
             let connectedPeripheral,
-            let writeCharacteristic
+            let writeCharacteristic,
+            let writeType = Self.writeType(for: writeCharacteristic.properties)
         else {
             callback.onError(.connectionFailed)
             return
         }
 
         let data = Data(requestBytes(request, deviceName: connectedPeripheral.name ?? ""))
+        if writeType == .withResponse {
+            write(data, to: connectedPeripheral, characteristic: writeCharacteristic, type: writeType)
+        } else if data.count <= connectedPeripheral.maximumWriteValueLength(for: .withoutResponse) {
+            enqueueWriteWithoutResponse(
+                data,
+                canSend: { connectedPeripheral.canSendWriteWithoutResponse },
+                send: { write($0, to: connectedPeripheral, characteristic: writeCharacteristic, type: .withoutResponse) }
+            )
+        } else {
+            Logger.bluetooth.error("Request exceeds the maximum write size without response")
+            handleWriteFailure()
+        }
+    }
+
+    static func writeType(for properties: CBCharacteristicProperties) -> CBCharacteristicWriteType? {
+        if properties.contains(.write) { return .withResponse }
+        if properties.contains(.writeWithoutResponse) { return .withoutResponse }
+        return nil
+    }
+
+    func enqueueWriteWithoutResponse(_ data: Data, canSend: () -> Bool, send: (Data) -> Void) {
+        queuedWritesWithoutResponse.append(data)
+        flushWritesWithoutResponse(canSend: canSend, send: send)
+    }
+
+    func flushWritesWithoutResponse(canSend: () -> Bool, send: (Data) -> Void) {
+        while !queuedWritesWithoutResponse.isEmpty, canSend() {
+            send(queuedWritesWithoutResponse.removeFirst())
+        }
+    }
+
+    private func write(_ data: Data, to peripheral: CBPeripheral, characteristic: CBCharacteristic, type: CBCharacteristicWriteType) {
         Logger.logBluetoothData(Array(data), direction: .outgoing)
-        connectedPeripheral.writeValue(data, for: writeCharacteristic, type: .withResponse)
+        peripheral.writeValue(data, for: characteristic, type: type)
+    }
+
+    private func handleWriteFailure() {
+        if isInitialConnectionComplete {
+            callback.onError(.connectionFailed)
+        } else {
+            failInitialSetup(.connectionFailed)
+        }
     }
 
     func processResponse(_ data: Data) {
@@ -1259,7 +1309,7 @@ extension Device: CBCentralManagerDelegate {
         MainActor.assumeIsolated {
             guard event == .peerConnected,
                   connectionStatus == .scanning,
-                  DeviceModel.getModel(for: peripheral.name ?? "", serialNumber: "")?.isSpeaker == true
+                  Self.canDiscoverViaConnectedControlService(name: peripheral.name)
             else { return }
             callback.onDiscover(peripheral)
         }
@@ -1412,6 +1462,14 @@ extension Device: CBPeripheralDelegate {
             if properties.contains(.notify) || properties.contains(.indicate) {
                 foundNotify = characteristic
             }
+        }
+
+        if preferredProprietaryServices[service.uuid.uuidString.uppercased()] != nil,
+           DeviceModel.getModel(for: peripheral.name ?? sessionPeripheralName ?? "", serialNumber: "") == .earNote,
+           let preferredNotify = characteristics.first(where: {
+               $0.uuid == earNoteNotifyUUID && !$0.properties.intersection([.notify, .indicate]).isEmpty
+           }) {
+            foundNotify = preferredNotify
         }
 
         // Calculate score for this service (higher is better)
@@ -1603,18 +1661,24 @@ extension Device: CBPeripheralDelegate {
         didWriteValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        guard error != nil else {
-            return
-        }
+        guard let error else { return }
 
         MainActor.assumeIsolated {
             guard isActiveSession(peripheral),
                   characteristic === writeCharacteristic else { return }
-            if isInitialConnectionComplete {
-                callback.onError(.connectionFailed)
-            } else {
-                failInitialSetup(.connectionFailed)
-            }
+            let failure = error as NSError
+            Logger.bluetooth.error("Bluetooth write failed: \(failure.domain, privacy: .public) \(failure.code, privacy: .public)")
+            handleWriteFailure()
+        }
+    }
+
+    nonisolated public func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        MainActor.assumeIsolated {
+            guard isActiveSession(peripheral), let writeCharacteristic else { return }
+            flushWritesWithoutResponse(
+                canSend: { peripheral.canSendWriteWithoutResponse },
+                send: { write($0, to: peripheral, characteristic: writeCharacteristic, type: .withoutResponse) }
+            )
         }
     }
 }

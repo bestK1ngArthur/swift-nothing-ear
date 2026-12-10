@@ -15,6 +15,42 @@ final class DeviceConnectionTests: XCTestCase {
         0x00, 0x03
     ])
 
+    func testConnectedControlServiceRecognizesEarNoteWithoutFastPair() {
+        XCTAssertTrue(Device.canDiscoverViaConnectedControlService(name: "Nothing Ear Note"))
+        XCTAssertTrue(Device.canDiscoverViaConnectedControlService(name: "Nothing Ear (note)"))
+        XCTAssertTrue(Device.canDiscoverViaConnectedControlService(name: "CMF Speaker S"))
+        XCTAssertFalse(Device.canDiscoverViaConnectedControlService(name: "Nothing Ear (3)"))
+        XCTAssertFalse(Device.canDiscoverViaConnectedControlService(name: nil))
+    }
+
+    func testWriteTypeUsesTheCharacteristicProperties() {
+        XCTAssertEqual(Device.writeType(for: [.writeWithoutResponse, .notify]), .withoutResponse)
+        XCTAssertEqual(Device.writeType(for: [.write, .writeWithoutResponse]), .withResponse)
+        XCTAssertEqual(Device.writeType(for: [.write]), .withResponse)
+        XCTAssertNil(Device.writeType(for: [.read, .notify]))
+    }
+
+    func testQueuedWritesResumeInOrderAndDropOnSessionReplacement() {
+        let device = Device(noOpCallback(), initializesBluetooth: false)
+        let identifier = UUID()
+        var sent: [Data] = []
+
+        device.beginConnectionSession(for: identifier, name: "Nothing Ear Note")
+        device.enqueueWriteWithoutResponse(Data([1]), canSend: { false }, send: { sent.append($0) })
+        device.enqueueWriteWithoutResponse(Data([2]), canSend: { false }, send: { sent.append($0) })
+        XCTAssertTrue(sent.isEmpty)
+
+        device.flushWritesWithoutResponse(canSend: { sent.isEmpty }, send: { sent.append($0) })
+        XCTAssertEqual(sent, [Data([1])])
+        device.flushWritesWithoutResponse(canSend: { true }, send: { sent.append($0) })
+        XCTAssertEqual(sent, [Data([1]), Data([2])])
+
+        device.enqueueWriteWithoutResponse(Data([3]), canSend: { false }, send: { sent.append($0) })
+        device.beginConnectionSession(for: identifier, name: "Nothing Ear Note")
+        device.enqueueWriteWithoutResponse(Data([4]), canSend: { true }, send: { sent.append($0) })
+        XCTAssertEqual(sent, [Data([1]), Data([2]), Data([4])])
+    }
+
     // MARK: Notifications
 
     func testNotificationWithoutSessionIsIgnored() {
