@@ -122,12 +122,6 @@ public final class Device: NSObject {
         "FE2C"  // Fast Pair (used for discovery, not for communication)
     ]
 
-    // Known proprietary services from Nothing/CMF devices, prioritised when scoring
-    private let preferredProprietaryServices: [String: Int] = [
-        "FD90": 300,
-        "0000FD90-0000-1000-8000-00805F9B34FB": 300 // Nothing Ear / CMF control service
-    ]
-
     // The manager delivers delegate callbacks on the main queue; they run synchronously on MainActor.
     private var centralManager: CBCentralManager!
     private var connectedPeripheral: CBPeripheral?
@@ -138,6 +132,10 @@ public final class Device: NSObject {
     private var sessionPeripheralIdentifier: UUID?
     private var sessionPeripheralName: String?
     private var pendingSetupError: ConnectionError?
+
+    private var sessionModelByName: DeviceModel? {
+        DeviceModel.getModel(for: sessionPeripheralName ?? connectedPeripheral?.name ?? "", serialNumber: "")
+    }
 
     // Dynamically discovered characteristics
     private var proprietaryService: CBService?
@@ -226,12 +224,14 @@ extension Device {
     @discardableResult
     public func checkAndConnectToExistingDevices() -> Bool {
         // Recognized dual-mode models may expose FD90 on a system connection.
-        let connectedControlDevices = centralManager.retrieveConnectedPeripherals(withServices: [controlServiceUUID])
-            .filter { Self.canDiscoverViaConnectedControlService(name: $0.name) }
-        let connectedPeripherals = centralManager.retrieveConnectedPeripherals(withServices: [fastPairUUID])
-            + connectedControlDevices
+        let connectedControlDevice = centralManager.retrieveConnectedPeripherals(withServices: [controlServiceUUID])
+            .compactMap { peripheral in
+                Self.connectedControlServicePriority(name: peripheral.name).map { (peripheral, $0) }
+            }
+            .min { $0.1 < $1.1 }?.0
+        let fastPairPeripheral = centralManager.retrieveConnectedPeripherals(withServices: [fastPairUUID]).first
 
-        guard let peripheral = connectedPeripherals.first else {
+        guard let peripheral = fastPairPeripheral ?? connectedControlDevice else {
             return false
         }
 
@@ -250,9 +250,11 @@ extension Device {
         return true
     }
 
-    static func canDiscoverViaConnectedControlService(name: String?) -> Bool {
-        guard let name, let model = DeviceModel.getModel(for: name, serialNumber: "") else { return false }
-        return model == .earNote || model.isSpeaker
+    static func connectedControlServicePriority(name: String?) -> Int? {
+        guard let name, let model = DeviceModel.getModel(for: name, serialNumber: "") else { return nil }
+        if model.isSpeaker { return 0 }
+        if model == .earNote { return 1 }
+        return nil
     }
 
     public func connect(to peripheral: CBPeripheral) {
@@ -1010,13 +1012,13 @@ extension Device {
     private func sendRequest(_ request: BluetoothRequest) {
         guard
             let connectedPeripheral,
-            let writeCharacteristic,
-            let writeType = Self.writeType(for: writeCharacteristic.properties)
+            let writeCharacteristic
         else {
             callback.onError(.connectionFailed)
             return
         }
 
+        let writeType = Self.writeType(for: writeCharacteristic.properties, model: sessionModelByName)
         let data = Data(requestBytes(request, deviceName: connectedPeripheral.name ?? ""))
         if writeType == .withResponse {
             write(data, to: connectedPeripheral, characteristic: writeCharacteristic, type: writeType)
@@ -1032,10 +1034,11 @@ extension Device {
         }
     }
 
-    static func writeType(for properties: CBCharacteristicProperties) -> CBCharacteristicWriteType? {
-        if properties.contains(.write) { return .withResponse }
-        if properties.contains(.writeWithoutResponse) { return .withoutResponse }
-        return nil
+    static func writeType(for properties: CBCharacteristicProperties, model: DeviceModel?) -> CBCharacteristicWriteType {
+        if model == .earNote, properties.contains(.writeWithoutResponse), !properties.contains(.write) {
+            return .withoutResponse
+        }
+        return .withResponse
     }
 
     func enqueueWriteWithoutResponse(_ data: Data, canSend: () -> Bool, send: (Data) -> Void) {
@@ -1309,7 +1312,7 @@ extension Device: CBCentralManagerDelegate {
         MainActor.assumeIsolated {
             guard event == .peerConnected,
                   connectionStatus == .scanning,
-                  Self.canDiscoverViaConnectedControlService(name: peripheral.name)
+                  Self.connectedControlServicePriority(name: peripheral.name) != nil
             else { return }
             callback.onDiscover(peripheral)
         }
@@ -1464,8 +1467,8 @@ extension Device: CBPeripheralDelegate {
             }
         }
 
-        if preferredProprietaryServices[service.uuid.uuidString.uppercased()] != nil,
-           DeviceModel.getModel(for: peripheral.name ?? sessionPeripheralName ?? "", serialNumber: "") == .earNote,
+        if sessionModelByName == .earNote,
+           Self.preferredServiceBonus(for: service.uuid.uuidString, model: .earNote) > 0,
            let preferredNotify = characteristics.first(where: {
                $0.uuid == earNoteNotifyUUID && !$0.properties.intersection([.notify, .indicate]).isEmpty
            }) {
@@ -1530,9 +1533,7 @@ extension Device: CBPeripheralDelegate {
         }
 
         // Strongly prefer known Nothing/CMF proprietary services
-        if let bonus = preferredProprietaryServices[serviceUUID] {
-            score += bonus
-        }
+        score += Self.preferredServiceBonus(for: serviceUUID, model: sessionModelByName)
 
         // Prefer .write over .writeWithoutResponse
         if let write = writeChar, write.properties.contains(.write) {
@@ -1545,6 +1546,14 @@ extension Device: CBPeripheralDelegate {
         }
 
         return score
+    }
+
+    static func preferredServiceBonus(for uuid: String, model: DeviceModel?) -> Int {
+        switch uuid.uppercased() {
+            case "0000FD90-0000-1000-8000-00805F9B34FB": 300
+            case "FD90" where model == .earNote: 300
+            default: 0
+        }
     }
 
     private func getCurrentServiceScore() -> Int {

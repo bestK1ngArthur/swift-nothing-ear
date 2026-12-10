@@ -16,18 +16,28 @@ final class DeviceConnectionTests: XCTestCase {
     ])
 
     func testConnectedControlServiceRecognizesEarNoteWithoutFastPair() {
-        XCTAssertTrue(Device.canDiscoverViaConnectedControlService(name: "Nothing Ear Note"))
-        XCTAssertTrue(Device.canDiscoverViaConnectedControlService(name: "Nothing Ear (note)"))
-        XCTAssertTrue(Device.canDiscoverViaConnectedControlService(name: "CMF Speaker S"))
-        XCTAssertFalse(Device.canDiscoverViaConnectedControlService(name: "Nothing Ear (3)"))
-        XCTAssertFalse(Device.canDiscoverViaConnectedControlService(name: nil))
+        XCTAssertEqual(Device.connectedControlServicePriority(name: "Nothing Ear Note"), 1)
+        XCTAssertEqual(Device.connectedControlServicePriority(name: "Nothing Ear (note)"), 1)
+        XCTAssertEqual(Device.connectedControlServicePriority(name: "CMF Speaker S"), 0)
+        XCTAssertNil(Device.connectedControlServicePriority(name: "Nothing Ear (3)"))
+        XCTAssertNil(Device.connectedControlServicePriority(name: nil))
     }
 
-    func testWriteTypeUsesTheCharacteristicProperties() {
-        XCTAssertEqual(Device.writeType(for: [.writeWithoutResponse, .notify]), .withoutResponse)
-        XCTAssertEqual(Device.writeType(for: [.write, .writeWithoutResponse]), .withResponse)
-        XCTAssertEqual(Device.writeType(for: [.write]), .withResponse)
-        XCTAssertNil(Device.writeType(for: [.read, .notify]))
+    func testShortControlServiceBonusIsLimitedToEarNote() {
+        XCTAssertEqual(Device.preferredServiceBonus(for: "FD90", model: .earNote), 300)
+        XCTAssertEqual(Device.preferredServiceBonus(for: "FD90", model: .ear3(.black)), 0)
+        XCTAssertEqual(Device.preferredServiceBonus(for: "FD90", model: nil), 0)
+        XCTAssertEqual(Device.preferredServiceBonus(
+            for: "0000FD90-0000-1000-8000-00805F9B34FB", model: .ear3(.black)
+        ), 300)
+    }
+
+    func testWriteWithoutResponseFallbackIsLimitedToEarNote() {
+        XCTAssertEqual(Device.writeType(for: [.writeWithoutResponse, .notify], model: .earNote), .withoutResponse)
+        XCTAssertEqual(Device.writeType(for: [.write, .writeWithoutResponse], model: .earNote), .withResponse)
+        XCTAssertEqual(Device.writeType(for: [.write], model: .earNote), .withResponse)
+        XCTAssertEqual(Device.writeType(for: [.writeWithoutResponse], model: .ear3(.black)), .withResponse)
+        XCTAssertEqual(Device.writeType(for: [.writeWithoutResponse], model: nil), .withResponse)
     }
 
     func testQueuedWritesResumeInOrderAndDropOnSessionReplacement() {

@@ -88,8 +88,8 @@ B191-specific settings and write path are verified.
 The device can also be discovered via `FD90` on an existing system connection,
 including GATT over BR/EDR when Core Bluetooth exposes it. For Ear (note), the
 library prefers the notification UUID used by Essential on `FD90` when present.
-It uses Core Bluetooth's ready callback for characteristics that only support
-writes without a response.
+For Ear (note) characteristics that only support writes without a response,
+the library uses Core Bluetooth's ready callback.
 
 The package does not implement Essential's BLE authentication, so setup may fail
 on firmware that requires it. Hardware response tests remain skipped until
