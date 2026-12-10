@@ -86,6 +86,7 @@ public final class Device: NSObject {
     public private(set) var deviceSettings: DeviceSettings?
 
     public private(set) var battery: Battery?
+    private var batterySessionGeneration: UInt64?
     public private(set) var ancMode: NoiseCancellationMode?
     public private(set) var enhancedBass: EnhancedBass?
     public private(set) var eqPreset: EQPreset?
@@ -102,6 +103,7 @@ public final class Device: NSObject {
     // Fast Pair service UUID for discovering Nothing devices
     private let fastPairUUID = CBUUID(string: "FE2C")
     private let controlServiceUUID = CBUUID(string: "FD90")
+    private let earNoteNotifyUUID = CBUUID(string: "CA235943-1810-45E6-8326-FC8CA3BC45CE")
 
     // Standard BLE services to filter out when looking for proprietary service
     private let standardServices: Set<String> = [
@@ -120,11 +122,6 @@ public final class Device: NSObject {
         "FE2C"  // Fast Pair (used for discovery, not for communication)
     ]
 
-    // Known proprietary services from Nothing/CMF devices, prioritised when scoring
-    private let preferredProprietaryServices: [String: Int] = [
-        "0000FD90-0000-1000-8000-00805F9B34FB": 300 // Nothing Ear / CMF control service
-    ]
-
     // The manager delivers delegate callbacks on the main queue; they run synchronously on MainActor.
     private var centralManager: CBCentralManager!
     private var connectedPeripheral: CBPeripheral?
@@ -136,10 +133,15 @@ public final class Device: NSObject {
     private var sessionPeripheralName: String?
     private var pendingSetupError: ConnectionError?
 
+    private var sessionModelByName: DeviceModel? {
+        DeviceModel.getModel(for: sessionPeripheralName ?? connectedPeripheral?.name ?? "", serialNumber: "")
+    }
+
     // Dynamically discovered characteristics
     private var proprietaryService: CBService?
     private var writeCharacteristic: CBCharacteristic?
     private var notifyCharacteristic: CBCharacteristic?
+    private var queuedWritesWithoutResponse: [Data] = []
 
     // Service discovery state
     private var candidateServices: [CBService] = []
@@ -205,7 +207,7 @@ extension Device {
 
         connectionStatus = .scanning
         #if os(iOS)
-        // Paired speakers can expose GATT over BR/EDR without an LE advertisement.
+        // Paired devices can expose GATT over BR/EDR without an LE advertisement.
         centralManager.registerForConnectionEvents(options: [.serviceUUIDs: [controlServiceUUID]])
         #endif
         centralManager.scanForPeripherals(withServices: [fastPairUUID, controlServiceUUID])
@@ -221,13 +223,15 @@ extension Device {
 
     @discardableResult
     public func checkAndConnectToExistingDevices() -> Bool {
-        // Speakers may expose the control service on an existing audio connection.
-        let pairedSpeakers = centralManager.retrieveConnectedPeripherals(withServices: [controlServiceUUID])
-            .filter { DeviceModel.getModel(for: $0.name ?? "", serialNumber: "")?.isSpeaker == true }
-        let connectedPeripherals = centralManager.retrieveConnectedPeripherals(withServices: [fastPairUUID])
-            + pairedSpeakers
+        // Recognized dual-mode models may expose FD90 on a system connection.
+        let connectedControlDevice = centralManager.retrieveConnectedPeripherals(withServices: [controlServiceUUID])
+            .compactMap { peripheral in
+                Self.connectedControlServicePriority(name: peripheral.name).map { (peripheral, $0) }
+            }
+            .min { $0.1 < $1.1 }?.0
+        let fastPairPeripheral = centralManager.retrieveConnectedPeripherals(withServices: [fastPairUUID]).first
 
-        guard let peripheral = connectedPeripherals.first else {
+        guard let peripheral = fastPairPeripheral ?? connectedControlDevice else {
             return false
         }
 
@@ -244,6 +248,13 @@ extension Device {
         connect(to: peripheral)
 
         return true
+    }
+
+    static func connectedControlServicePriority(name: String?) -> Int? {
+        guard let name, let model = DeviceModel.getModel(for: name, serialNumber: "") else { return nil }
+        if model.isSpeaker { return 0 }
+        if model == .earNote { return 1 }
+        return nil
     }
 
     public func connect(to peripheral: CBPeripheral) {
@@ -356,7 +367,7 @@ extension Device {
             }
 
             isAdvancedEQEnabled = true
-            sendRequest(.setAdvancedEQ(true, operationID: nextOperationID()))
+            sendRequest(.setAdvancedEQ(true, for: deviceInfo.model, operationID: nextOperationID()))
             return
         }
 
@@ -368,7 +379,7 @@ extension Device {
         if supportsAdvancedEQ {
             // Leave advanced EQ before applying a preset.
             isAdvancedEQEnabled = false
-            sendRequest(.setAdvancedEQ(false, operationID: nextOperationID()))
+            sendRequest(.setAdvancedEQ(false, for: deviceInfo.model, operationID: nextOperationID()))
         }
 
         sendRequest(request)
@@ -391,6 +402,7 @@ extension Device {
         let request = BluetoothRequest.setCustomEQPreset(
             preset,
             specs: deviceInfo.model.eqPresetCustomSpecs,
+            for: deviceInfo.model,
             operationID: nextOperationID()
         )
         sendRequest(request)
@@ -432,6 +444,7 @@ extension Device {
         sendRequest(
             .setLowLatency(
                 isEnabled,
+                for: deviceInfo.model,
                 operationID: nextOperationID()
             )
         )
@@ -517,7 +530,9 @@ extension Device {
             return
         }
 
-        guard !deviceInfo.model.isSpeaker || ringBuds.bud == .unibody else {
+        let model = deviceInfo.model
+        guard (!model.isSpeaker || ringBuds.bud == .unibody),
+              (model != .earNote || ringBuds.bud != .unibody) else {
             callback.onError(.unsupportedOperation)
             return
         }
@@ -572,6 +587,7 @@ extension Device {
         proprietaryService = nil
         writeCharacteristic = nil
         notifyCharacteristic = nil
+        queuedWritesWithoutResponse.removeAll()
         candidateServices.removeAll()
         servicesToCheck = 0
         servicesChecked = 0
@@ -1002,9 +1018,51 @@ extension Device {
             return
         }
 
+        let writeType = Self.writeType(for: writeCharacteristic.properties, model: sessionModelByName)
         let data = Data(requestBytes(request, deviceName: connectedPeripheral.name ?? ""))
+        if writeType == .withResponse {
+            write(data, to: connectedPeripheral, characteristic: writeCharacteristic, type: writeType)
+        } else if data.count <= connectedPeripheral.maximumWriteValueLength(for: .withoutResponse) {
+            enqueueWriteWithoutResponse(
+                data,
+                canSend: { connectedPeripheral.canSendWriteWithoutResponse },
+                send: { write($0, to: connectedPeripheral, characteristic: writeCharacteristic, type: .withoutResponse) }
+            )
+        } else {
+            Logger.bluetooth.error("Request exceeds the maximum write size without response")
+            handleWriteFailure()
+        }
+    }
+
+    static func writeType(for properties: CBCharacteristicProperties, model: DeviceModel?) -> CBCharacteristicWriteType {
+        if model == .earNote, properties.contains(.writeWithoutResponse), !properties.contains(.write) {
+            return .withoutResponse
+        }
+        return .withResponse
+    }
+
+    func enqueueWriteWithoutResponse(_ data: Data, canSend: () -> Bool, send: (Data) -> Void) {
+        queuedWritesWithoutResponse.append(data)
+        flushWritesWithoutResponse(canSend: canSend, send: send)
+    }
+
+    func flushWritesWithoutResponse(canSend: () -> Bool, send: (Data) -> Void) {
+        while !queuedWritesWithoutResponse.isEmpty, canSend() {
+            send(queuedWritesWithoutResponse.removeFirst())
+        }
+    }
+
+    private func write(_ data: Data, to peripheral: CBPeripheral, characteristic: CBCharacteristic, type: CBCharacteristicWriteType) {
         Logger.logBluetoothData(Array(data), direction: .outgoing)
-        connectedPeripheral.writeValue(data, for: writeCharacteristic, type: .withResponse)
+        peripheral.writeValue(data, for: characteristic, type: type)
+    }
+
+    private func handleWriteFailure() {
+        if isInitialConnectionComplete {
+            callback.onError(.connectionFailed)
+        } else {
+            failInitialSetup(.connectionFailed)
+        }
     }
 
     func processResponse(_ data: Data) {
@@ -1058,8 +1116,10 @@ extension Device {
 
             case BluetoothCommand.Response.batteryA,
                 BluetoothCommand.Response.batteryB:
-                if let deviceInfo, let battery = response.parseBattery(model: deviceInfo.model) {
+                let previous = batterySessionGeneration == sessionGeneration ? battery : nil
+                if let deviceInfo, let battery = response.parseBattery(model: deviceInfo.model, previous: previous) {
                     self.battery = battery
+                    batterySessionGeneration = sessionGeneration
                     callback.onUpdateBattery(battery)
 
                     let batteryDescription: String
@@ -1077,7 +1137,7 @@ extension Device {
             case BluetoothCommand.Response.ancA,
                 BluetoothCommand.Response.ancB,
                 BluetoothCommand.Response.ancC:
-                if let ancMode = response.parseANCMode() {
+                if let ancMode = response.parseANCMode(for: deviceInfo?.model) {
                     self.ancMode = ancMode
                     callback.onUpdateNoiseCancellation(ancMode)
                     Logger.parsing.info("🔇 Parsed ANC mode: \(String(describing: ancMode), privacy: .public)")
@@ -1152,7 +1212,7 @@ extension Device {
                 }
 
             case BluetoothCommand.Response.gesture:
-                let gestures = response.parseGestures()
+                let gestures = response.parseGestures(for: deviceInfo?.model)
                 if !gestures.isEmpty {
                     Logger.parsing.info("👆 Parsed gestures: \(gestures.count, privacy: .public) gesture(s)")
                 } else {
@@ -1167,6 +1227,8 @@ extension Device {
                 }
 
             case BluetoothCommand.Response.ringBuds:
+                // Essential logs Ear (note)'s Find My reply without decoding a state.
+                guard deviceInfo?.model != .earNote else { return }
                 if let ringBuds = response.parseRingBuds() {
                     self.ringBuds = ringBuds
                     callback.onUpdateRingBuds(ringBuds)
@@ -1250,7 +1312,7 @@ extension Device: CBCentralManagerDelegate {
         MainActor.assumeIsolated {
             guard event == .peerConnected,
                   connectionStatus == .scanning,
-                  DeviceModel.getModel(for: peripheral.name ?? "", serialNumber: "")?.isSpeaker == true
+                  Self.connectedControlServicePriority(name: peripheral.name) != nil
             else { return }
             callback.onDiscover(peripheral)
         }
@@ -1405,6 +1467,14 @@ extension Device: CBPeripheralDelegate {
             }
         }
 
+        if sessionModelByName == .earNote,
+           Self.preferredServiceBonus(for: service.uuid.uuidString, model: .earNote) > 0,
+           let preferredNotify = characteristics.first(where: {
+               $0.uuid == earNoteNotifyUUID && !$0.properties.intersection([.notify, .indicate]).isEmpty
+           }) {
+            foundNotify = preferredNotify
+        }
+
         // Calculate score for this service (higher is better)
         let score = calculateServiceScore(
             service: service,
@@ -1463,9 +1533,7 @@ extension Device: CBPeripheralDelegate {
         }
 
         // Strongly prefer known Nothing/CMF proprietary services
-        if let bonus = preferredProprietaryServices[serviceUUID] {
-            score += bonus
-        }
+        score += Self.preferredServiceBonus(for: serviceUUID, model: sessionModelByName)
 
         // Prefer .write over .writeWithoutResponse
         if let write = writeChar, write.properties.contains(.write) {
@@ -1478,6 +1546,14 @@ extension Device: CBPeripheralDelegate {
         }
 
         return score
+    }
+
+    static func preferredServiceBonus(for uuid: String, model: DeviceModel?) -> Int {
+        switch uuid.uppercased() {
+            case "0000FD90-0000-1000-8000-00805F9B34FB": 300
+            case "FD90" where model == .earNote: 300
+            default: 0
+        }
     }
 
     private func getCurrentServiceScore() -> Int {
@@ -1594,18 +1670,24 @@ extension Device: CBPeripheralDelegate {
         didWriteValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        guard error != nil else {
-            return
-        }
+        guard let error else { return }
 
         MainActor.assumeIsolated {
             guard isActiveSession(peripheral),
                   characteristic === writeCharacteristic else { return }
-            if isInitialConnectionComplete {
-                callback.onError(.connectionFailed)
-            } else {
-                failInitialSetup(.connectionFailed)
-            }
+            let failure = error as NSError
+            Logger.bluetooth.error("Bluetooth write failed: \(failure.domain, privacy: .public) \(failure.code, privacy: .public)")
+            handleWriteFailure()
+        }
+    }
+
+    nonisolated public func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        MainActor.assumeIsolated {
+            guard isActiveSession(peripheral), let writeCharacteristic else { return }
+            flushWritesWithoutResponse(
+                canSend: { peripheral.canSendWriteWithoutResponse },
+                send: { write($0, to: peripheral, characteristic: writeCharacteristic, type: .withoutResponse) }
+            )
         }
     }
 }

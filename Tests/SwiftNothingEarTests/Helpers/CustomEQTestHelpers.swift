@@ -8,10 +8,10 @@ func assertCustomEQWrite(
     line: UInt = #line
 ) {
     let specs = model.eqPresetCustomSpecs
-    let request = BluetoothRequest.setCustomEQPreset(preset, specs: specs, operationID: 0x01)
+    let request = BluetoothRequest.setCustomEQPreset(preset, specs: specs, for: model, operationID: 0x01)
 
     XCTAssertEqual(request.command, BluetoothCommand.RequestWrite.customEQ, file: file, line: line)
-    XCTAssertEqual(request.payload.count, 53, file: file, line: line)
+    XCTAssertEqual(request.payload.count, model == .earNote ? 44 : 53, file: file, line: line)
     XCTAssertEqual(request.payload.first, 0x03, file: file, line: line)
 
     let maxGain = max(
@@ -84,7 +84,7 @@ private struct EQBandView {
 }
 
 private func decodeBands(from payload: [UInt8]) -> [EQBandView] {
-    guard payload.count >= 1 + 4 + (3 * 16) else {
+    guard payload.count >= 1 + 4 + (3 * 13) else {
         return []
     }
 

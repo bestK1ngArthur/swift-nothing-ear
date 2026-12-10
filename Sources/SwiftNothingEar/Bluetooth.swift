@@ -159,6 +159,26 @@ struct Gesture {
 
     func isWritable(for model: DeviceModel) -> Bool {
         guard action != .customAction else { return false }
+        if model == .earNote {
+            // Essential assigns button 1 to earbud controls and the TALK button.
+            // The RECORD button has a separate profile and is not addressed here.
+            switch device {
+                case .left, .right:
+                    switch type {
+                        case .doubleTap, .trippleTap:
+                            return [.nextTrack, .previousTrack, .voiceAssistant, .none].contains(action)
+                        case .longPress, .doubleTapAndHold:
+                            return [.ancToggle, .voiceAssistant, .volumeUp, .volumeDown, .none].contains(action)
+                        case .tap:
+                            return false
+                    }
+                case .chargingCase:
+                    return type == .longPress && (action == .voiceAssistant || action == .none)
+                case .speaker, nil:
+                    return false
+            }
+        }
+        guard device != .chargingCase, type != .doubleTapAndHold else { return false }
         if model.isSpeaker {
             return type == .longPress
                 && (device == nil || device == .speaker)
@@ -179,9 +199,14 @@ struct DeviceIdentity {
 extension BluetoothRequest {
 
     func toBytes(for model: DeviceModel? = nil) -> [UInt8] {
+        let payload: [UInt8] = switch (payload.isEmpty, model, command) {
+        // Essential requests both ANC state fields on Ear (note).
+        case (true, .earNote, BluetoothCommand.RequestRead.anc): [0x03]
         // Speaker queries use endpoint 7 in the payload while retaining frame type 1.
         // Nonempty payloads already encode their command-specific fields.
-        let payload = payload.isEmpty && model?.isSpeaker == true ? [UInt8(0x07)] : payload
+        case (true, let model?, _) where model.isSpeaker: [0x07]
+        default: self.payload
+        }
         var header = Self.headerPrefix
 
         // Add command bytes (little endian)
@@ -248,6 +273,7 @@ extension BluetoothRequest {
         for model: DeviceModel,
         operationID: UInt8
     ) -> Self? {
+        if model == .earNote, !EQPreset.allSupported(by: model).contains(preset) { return nil }
         guard let value = preset.rawValue8(for: model) else {
             return nil
         }
@@ -256,18 +282,20 @@ extension BluetoothRequest {
             command: model.supportsListeningMode
                 ? BluetoothCommand.RequestWrite.listeningMode
                 : BluetoothCommand.RequestWrite.eq,
-            payload: [value, 0x00],
+            payload: model == .earNote ? [value] : [value, 0x00],
             operationID: operationID
         )
     }
 
     static func setAdvancedEQ(
         _ isEnabled: Bool,
+        for model: DeviceModel? = nil,
         operationID: UInt8
     ) -> Self {
-        Self(
+        let value: UInt8 = isEnabled ? 0x01 : 0x00
+        return Self(
             command: BluetoothCommand.RequestWrite.advancedEQ,
-            payload: [isEnabled ? 0x01 : 0x00, 0x00],
+            payload: model == .earNote ? [value] : [value, 0x00],
             operationID: operationID
         )
     }
@@ -275,9 +303,10 @@ extension BluetoothRequest {
     static func setCustomEQPreset(
         _ preset: EQPresetCustom,
         specs: EQPresetCustomSpecs,
+        for model: DeviceModel? = nil,
         operationID: UInt8
     ) -> Self {
-        let payload = Self.encodeCustomEQPayload(preset, spec: specs)
+        let payload = Self.encodeCustomEQPayload(preset, spec: specs, padsBands: model != .earNote)
         return Self(
             command: BluetoothCommand.RequestWrite.customEQ,
             payload: payload,
@@ -321,12 +350,13 @@ extension BluetoothRequest {
 
     static func setLowLatency(
         _ isEnabled: Bool,
+        for model: DeviceModel? = nil,
         operationID: UInt8
     ) -> Self {
-        let payload: [UInt8] = [isEnabled ? 0x01 : 0x02, 0x00]
+        let value: UInt8 = isEnabled ? 0x01 : 0x02
         return Self(
             command: BluetoothCommand.RequestWrite.lowLatency,
-            payload: payload,
+            payload: model == .earNote ? [value] : [value, 0x00],
             operationID: operationID
         )
     }
@@ -370,7 +400,7 @@ extension BluetoothRequest {
         operationID: UInt8
     ) -> Self {
         let firstByte: UInt8 = switch ringBuds.bud {
-            case .left: 0x01
+            case .left: model == .earNote ? 0x02 : 0x01
             case .right: 0x03
             case .unibody: model?.isSpeaker == true ? 0x07 : 0x06
         }
@@ -398,7 +428,8 @@ private extension BluetoothRequest {
 
     static func encodeCustomEQPayload(
         _ preset: EQPresetCustom,
-        spec: EQPresetCustomSpecs
+        spec: EQPresetCustomSpecs,
+        padsBands: Bool
     ) -> [UInt8] {
         func clamp(_ value: Int) -> Int {
             Swift.max(-6, Swift.min(6, value))
@@ -445,9 +476,9 @@ private extension BluetoothRequest {
         }
         let totalGain = -maxGain
 
-        // The buffer is sized 16 bytes per band, while each band takes 13 bytes,
-        // so the packet ends with zero padding.
-        let packetSize = 1 + 4 + (eqBands.count * 16)
+        // Each band takes 13 bytes. Essential sends just those bytes for Ear (note),
+        // while the other models retain the previous length and trailing padding.
+        let packetSize = 1 + 4 + eqBands.count * (padsBands ? 16 : 13)
         var packet = [UInt8](repeating: 0, count: packetSize)
         var offset = 0
 
@@ -483,12 +514,15 @@ private extension BluetoothRequest {
 
 extension BluetoothResponse {
 
-    func parseBattery(model: DeviceModel) -> Battery? {
+    func parseBattery(model: DeviceModel, previous: Battery? = nil) -> Battery? {
         guard payload.count >= 1 else {
             return nil
         }
 
         switch model {
+        case .earNote:
+            return parseEarNoteBattery(previous: previous)
+
         case .cmfSpeakerS, .cmfSpeakerM:
             // Count followed by (component ID, charging bit + percentage) pairs.
             let count = Int(payload[0])
@@ -555,7 +589,52 @@ extension BluetoothResponse {
         }
     }
 
-    func parseANCMode() -> NoiseCancellationMode? {
+    private func parseEarNoteBattery(previous: Battery?) -> Battery? {
+        // Essential processes each complete (component, level) pair after the
+        // first byte. Partial updates can omit the case or either earbud.
+        var levels: [UInt8: BatteryLevel] = [:]
+        for offset in stride(from: 1, to: payload.count - 1, by: 2) {
+            let component = payload[offset]
+            guard (0x02...0x04).contains(component) else { continue }
+            let raw = payload[offset + 1]
+            let level = Int(raw & 0x7F)
+            levels[component] = level <= 100
+                ? .init(level: level, isCharging: raw & 0x80 != 0, isConnected: true)
+                : .disconnected
+        }
+        guard !levels.isEmpty else { return nil }
+
+        let oldLevels: (chargingCase: BatteryLevel, left: BatteryLevel, right: BatteryLevel)
+        if case .budsWithCase(let chargingCase, let left, let right) = previous {
+            oldLevels = (chargingCase, left, right)
+        } else {
+            oldLevels = (.disconnected, .disconnected, .disconnected)
+        }
+        return .budsWithCase(
+            case: levels[0x04] ?? oldLevels.chargingCase,
+            leftBud: levels[0x02] ?? oldLevels.left,
+            rightBud: levels[0x03] ?? oldLevels.right
+        )
+    }
+
+    func parseANCMode(for model: DeviceModel? = nil) -> NoiseCancellationMode? {
+        if model == .earNote {
+            // The 0x03 query returns triplets for current mode (type 1) and the
+            // retained active ANC level (type 2). Only type 1 is current state.
+            var mode: NoiseCancellationMode?
+            for offset in stride(from: 0, to: payload.count - 2, by: 3) where payload[offset] == 0x01 {
+                let value = payload[offset + 1]
+                let current: NoiseCancellationMode? = switch value {
+                    case 0x00: .off
+                    case 0xFE: .transparent
+                    default: .from8BitValue(value)
+                }
+                if let current {
+                    mode = current
+                }
+            }
+            return mode
+        }
         guard payload.count >= 2 else {
             return nil
         }
@@ -564,13 +643,12 @@ extension BluetoothResponse {
     }
 
     func parseEQPreset(for model: DeviceModel) -> EQPreset? {
-        if payload.count > 1 {
-            return .from8BitValue(payload[1], for: model)
-        } else if payload.count == 1 {
-            return .from8BitValue(payload[0], for: model)
-        } else {
+        guard let value = payload.count > 1 ? payload[1] : payload.first,
+              let preset = EQPreset.from8BitValue(value, for: model) else {
             return nil
         }
+        if model == .earNote, !EQPreset.allSupported(by: model).contains(preset) { return nil }
+        return preset
     }
 
     func parseAdvancedEQ() -> Bool? {
@@ -626,7 +704,7 @@ extension BluetoothResponse {
         )
     }
 
-    func parseGestures() -> [Gesture] {
+    func parseGestures(for model: DeviceModel? = nil) -> [Gesture] {
         guard payload.count >= 1 else {
             return []
         }
@@ -647,6 +725,12 @@ extension BluetoothResponse {
                 let action = GestureAction.from8BitValue(payload[offset + 3])
             else {
                 continue
+            }
+            if model == .earNote {
+                // Keep settings for button 1, including the TALK button.
+                guard payload[offset + 1] == 0x01, device != .speaker else { continue }
+            } else {
+                guard device != .chargingCase, type != .doubleTapAndHold else { continue }
             }
 
             gestures.append(.init(type: type, action: action, device: device))
@@ -1023,6 +1107,7 @@ extension GestureDevice {
         switch self {
             case .left: return 0x02
             case .right: return 0x03
+            case .chargingCase: return 0x04
             case .speaker: return 0x07
         }
     }
@@ -1031,6 +1116,7 @@ extension GestureDevice {
         switch value {
             case 0x02: return .left
             case 0x03: return .right
+            case 0x04: return .chargingCase
             case 0x07: return .speaker
             default: return nil
         }
@@ -1047,6 +1133,7 @@ extension GestureType {
             case .doubleTap: return 0x02
             case .trippleTap: return 0x03
             case .longPress: return 0x07
+            case .doubleTapAndHold: return 0x09
         }
     }
 
@@ -1056,6 +1143,7 @@ extension GestureType {
             case 0x02: return .doubleTap
             case 0x03: return .trippleTap
             case 0x07: return .longPress
+            case 0x09: return .doubleTapAndHold
             default: return nil
         }
     }
@@ -1067,13 +1155,14 @@ extension GestureAction {
 
     // Gesture operation codes.
     func rawValue8(for type: GestureType) -> UInt8 {
+        let isHeld = type == .longPress || type == .doubleTapAndHold
         switch self {
             case .none: return 0x01
             case .playPause: return 0x02
             case .nextTrack: return 0x09
             case .previousTrack: return 0x08
-            case .volumeUp: return type == .longPress ? 0x12 : 0x06
-            case .volumeDown: return type == .longPress ? 0x13 : 0x07
+            case .volumeUp: return isHeld ? 0x12 : 0x06
+            case .volumeDown: return isHeld ? 0x13 : 0x07
             case .voiceAssistant: return 0x0B
             case .ancToggle: return 0x0A
             case .bassBoostToggle: return 0x1C

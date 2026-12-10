@@ -6,6 +6,7 @@ public enum DeviceModel: Sendable, Equatable {
     case ear2(Ear2)                       // Nothing Ear (2)
     case ear3(Ear3)                       // Nothing Ear (3)
     case ear3A(Ear3A)                     // Nothing Ear (3a)
+    case earNote                         // Nothing Ear (note)
     case earStick                         // Nothing Ear (stick)
     case earOpen(EarOpen)                 // Nothing Ear (open)
     case ear(Ear)                         // Nothing Ear
@@ -164,6 +165,7 @@ extension DeviceModel {
             case .ear2: return "Nothing Ear (2)"
             case .ear3: return "Nothing Ear (3)"
             case .ear3A: return "Nothing Ear (3a)"
+            case .earNote: return "Nothing Ear (note)"
             case .earStick: return "Nothing Ear (stick)"
             case .earOpen: return "Nothing Ear (open)"
             case .ear: return "Nothing Ear"
@@ -192,6 +194,7 @@ extension DeviceModel {
             case .ear2: "B155"
             case .ear3: "B173"
             case .ear3A: "B190"
+            case .earNote: "B191"
             case .earStick: "B157"
             case .earOpen: "B174"
             case .ear: "B171"
@@ -320,6 +323,7 @@ extension DeviceModel {
             case "Nothing Headphone (1) Pro": .headphone1Pro(.black)
             case "Nothing Ear (3)": .ear3(.black)
             case "Nothing Ear (3a)": .ear3A(.black)
+            case "Nothing Ear Note", "Nothing Ear (note)": .earNote
             case "CMF Headphone Pro": .cmfHeadphonePro(.darkGrey)
             case "CMF Clip Pro": .cmfClipPro(.darkGrey)
             case "CMF Speaker S": .cmfSpeakerS(.darkGrey)
@@ -397,6 +401,8 @@ extension DeviceModel {
     }
 
     private static func getModel(fromSKU sku: String) -> Self? {
+        // Ear (note)'s APK color IDs and Fast Pair IDs are not serial SKUs.
+        // Keep name-only detection until actual serial mappings are available.
         return switch sku {
             case "01", "03", "07":
                 .ear1(.white)
@@ -476,6 +482,7 @@ extension DeviceModel {
             case (.ear2, .ear2): true
             case (.ear3, .ear3): true
             case (.ear3A, .ear3A): true
+            case (.earNote, .earNote): true
             case (.earStick, .earStick): true
             case (.earOpen, .earOpen): true
             case (.ear, .ear): true

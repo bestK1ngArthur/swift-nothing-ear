@@ -56,6 +56,7 @@ extension EQPreset: DeviceCapability {
             case .ear2,
                  .ear3,
                  .ear3A,
+                 .earNote,
                  .earStick,
                  .earOpen,
                  .ear,
@@ -181,7 +182,8 @@ extension DeviceModel {
             case .headphone1,
                  .headphone1Pro,
                  .headphoneA,
-                 .cmfHeadphonePro:
+                 .cmfHeadphonePro,
+                 .earNote:
                 return spec3500
 
             case .earStick:

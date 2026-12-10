@@ -27,6 +27,7 @@ extension SpatialAudioMode: DeviceCapability {
         switch model {
             case .ear3,
                  .ear3A,
+                 .earNote,
                  .headphone1,
                  .headphone1Pro,
                  .headphoneA,
@@ -62,6 +63,7 @@ extension SpatialAudioMode: DeviceCapability {
 
             case .ear3,
                  .ear3A,
+                 .earNote,
                  .cmfBudsNeo,
                  .cmfBuds2,
                  .cmfBuds2Plus,
@@ -104,6 +106,7 @@ extension SpatialAudioMode: DeviceCapability {
                 true
 
             case .ear1,
+                 .earNote,
                  .ear2,
                  .ear3,
                  .ear3A,

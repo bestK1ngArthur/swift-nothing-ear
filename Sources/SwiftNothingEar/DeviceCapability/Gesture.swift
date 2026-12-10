@@ -4,6 +4,8 @@ public enum GestureDevice: Sendable {
     case left
     case right
     case speaker
+    /// The TALK button on Nothing Ear (note)'s charging case.
+    case chargingCase
 }
 
 public enum GestureType: Sendable {
@@ -11,6 +13,7 @@ public enum GestureType: Sendable {
     case doubleTap
     case trippleTap
     case longPress
+    case doubleTapAndHold
 }
 
 public enum GestureAction: Sendable {

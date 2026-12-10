@@ -15,6 +15,52 @@ final class DeviceConnectionTests: XCTestCase {
         0x00, 0x03
     ])
 
+    func testConnectedControlServiceRecognizesEarNoteWithoutFastPair() {
+        XCTAssertEqual(Device.connectedControlServicePriority(name: "Nothing Ear Note"), 1)
+        XCTAssertEqual(Device.connectedControlServicePriority(name: "Nothing Ear (note)"), 1)
+        XCTAssertEqual(Device.connectedControlServicePriority(name: "CMF Speaker S"), 0)
+        XCTAssertNil(Device.connectedControlServicePriority(name: "Nothing Ear (3)"))
+        XCTAssertNil(Device.connectedControlServicePriority(name: nil))
+    }
+
+    func testShortControlServiceBonusIsLimitedToEarNote() {
+        XCTAssertEqual(Device.preferredServiceBonus(for: "FD90", model: .earNote), 300)
+        XCTAssertEqual(Device.preferredServiceBonus(for: "FD90", model: .ear3(.black)), 0)
+        XCTAssertEqual(Device.preferredServiceBonus(for: "FD90", model: nil), 0)
+        XCTAssertEqual(Device.preferredServiceBonus(
+            for: "0000FD90-0000-1000-8000-00805F9B34FB", model: .ear3(.black)
+        ), 300)
+    }
+
+    func testWriteWithoutResponseFallbackIsLimitedToEarNote() {
+        XCTAssertEqual(Device.writeType(for: [.writeWithoutResponse, .notify], model: .earNote), .withoutResponse)
+        XCTAssertEqual(Device.writeType(for: [.write, .writeWithoutResponse], model: .earNote), .withResponse)
+        XCTAssertEqual(Device.writeType(for: [.write], model: .earNote), .withResponse)
+        XCTAssertEqual(Device.writeType(for: [.writeWithoutResponse], model: .ear3(.black)), .withResponse)
+        XCTAssertEqual(Device.writeType(for: [.writeWithoutResponse], model: nil), .withResponse)
+    }
+
+    func testQueuedWritesResumeInOrderAndDropOnSessionReplacement() {
+        let device = Device(noOpCallback(), initializesBluetooth: false)
+        let identifier = UUID()
+        var sent: [Data] = []
+
+        device.beginConnectionSession(for: identifier, name: "Nothing Ear Note")
+        device.enqueueWriteWithoutResponse(Data([1]), canSend: { false }, send: { sent.append($0) })
+        device.enqueueWriteWithoutResponse(Data([2]), canSend: { false }, send: { sent.append($0) })
+        XCTAssertTrue(sent.isEmpty)
+
+        device.flushWritesWithoutResponse(canSend: { sent.isEmpty }, send: { sent.append($0) })
+        XCTAssertEqual(sent, [Data([1])])
+        device.flushWritesWithoutResponse(canSend: { true }, send: { sent.append($0) })
+        XCTAssertEqual(sent, [Data([1]), Data([2])])
+
+        device.enqueueWriteWithoutResponse(Data([3]), canSend: { false }, send: { sent.append($0) })
+        device.beginConnectionSession(for: identifier, name: "Nothing Ear Note")
+        device.enqueueWriteWithoutResponse(Data([4]), canSend: { true }, send: { sent.append($0) })
+        XCTAssertEqual(sent, [Data([1]), Data([2]), Data([4])])
+    }
+
     // MARK: Notifications
 
     func testNotificationWithoutSessionIsIgnored() {
