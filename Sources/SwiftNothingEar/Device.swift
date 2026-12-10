@@ -228,9 +228,7 @@ extension Device {
         let connectedPeripherals = centralManager.retrieveConnectedPeripherals(withServices: [fastPairUUID])
             + pairedSpeakers
 
-        guard let peripheral = connectedPeripherals.first(where: {
-            DeviceModel.getModel(for: $0.name ?? "", serialNumber: "")?.supportsBluetoothControl != false
-        }) else {
+        guard let peripheral = connectedPeripherals.first else {
             return false
         }
 
@@ -260,19 +258,13 @@ extension Device {
             return
         }
 
-        guard beginConnectionSession(for: peripheral.identifier, name: peripheral.name) else { return }
         stopScanning()
+        beginConnectionSession(for: peripheral.identifier, name: peripheral.name)
         connectedPeripheral = peripheral
         centralManager.connect(peripheral, options: nil)
     }
 
-    @discardableResult
-    func beginConnectionSession(for peripheralIdentifier: UUID, name: String?) -> Bool {
-        if DeviceModel.getModel(for: name ?? "", serialNumber: "")?.supportsBluetoothControl == false {
-            // Recognition alone must not start an unverified control handshake.
-            callback.onConnect(.failure(ConnectionError.unsupportedOperation))
-            return false
-        }
+    func beginConnectionSession(for peripheralIdentifier: UUID, name: String?) {
         resetSessionState()
         sessionPeripheralIdentifier = peripheralIdentifier
         sessionPeripheralName = name
@@ -281,7 +273,6 @@ extension Device {
             Logger.bluetooth.warning("⏱️ Initial setup timed out")
             device.failInitialSetup(.timeout)
         }
-        return true
     }
 
     public func disconnect() {
@@ -294,10 +285,6 @@ extension Device {
     /// correct device detection should store that selection themselves and
     /// reapply it after reconnecting.
     public func setEffectiveModelOverride(_ model: DeviceModel) {
-        guard model.supportsBluetoothControl else {
-            callback.onError(.unsupportedOperation)
-            return
-        }
         updateDeviceInfo { deviceInfo in
             deviceInfo.model = model
         }
@@ -1012,10 +999,6 @@ extension Device {
     }
 
     private func sendRequest(_ request: BluetoothRequest) {
-        guard deviceInfo?.model.supportsBluetoothControl != false else {
-            callback.onError(.unsupportedOperation)
-            return
-        }
         guard
             let connectedPeripheral,
             let writeCharacteristic

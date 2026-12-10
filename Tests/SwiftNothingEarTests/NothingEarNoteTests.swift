@@ -28,9 +28,8 @@ final class NothingEarNoteTests: XCTestCase {
         throw XCTSkip("Nothing X 3.10.6 provides B191 color/Fast Pair IDs, but no serial SKU mappings or captured serials.")
     }
 
-    func testEssentialCapabilitiesAreIndependentOfConnectionSupport() {
+    func testEssentialCapabilities() {
         let model = DeviceModel.earNote
-        XCTAssertFalse(model.supportsBluetoothControl)
         XCTAssertTrue(model.supportsNoiseCancellation)
         XCTAssertTrue(model.supportsSpatialAudio)
         XCTAssertFalse(model.supportsEnhancedBass)
@@ -139,46 +138,19 @@ final class NothingEarNoteTests: XCTestCase {
     }
 
     @MainActor
-    func testConnectionIsRejectedBeforeStartingASession() {
-        var failures = 0
-        let device = Device(callback(onConnect: { result in
-            if case .failure(ConnectionError.unsupportedOperation) = result { failures += 1 }
+    func testConnectionSessionCanStartTheHandshake() {
+        let device = Device(callback(onConnect: { _ in
+            XCTFail("The session must wait for device info before reporting a connection result")
         }), initializesBluetooth: false)
+        var handshakeCount = 0
 
-        XCTAssertFalse(device.beginConnectionSession(for: UUID(), name: "Nothing Ear Note"))
-
-        XCTAssertEqual(failures, 1)
-        XCTAssertTrue(device.connectionStatus == .disconnected)
-        XCTAssertNil(device.deviceInfo)
-    }
-
-    @MainActor
-    func testRejectedConnectionPreservesExistingSessionWork() async {
-        var failures = 0
-        let device = Device(callback(onConnect: { result in
-            if case .failure(ConnectionError.unsupportedOperation) = result { failures += 1 }
-        }), initializesBluetooth: false)
-        XCTAssertTrue(device.beginConnectionSession(for: UUID(), name: "Nothing Ear"))
-        let currentAction = expectation(description: "Existing session work still runs")
-        device.runTasks([{}, { currentAction.fulfill() }], delay: 0.02)
-
-        XCTAssertFalse(device.beginConnectionSession(for: UUID(), name: "Nothing Ear (note)"))
-
-        XCTAssertEqual(failures, 1)
+        device.beginConnectionSession(for: UUID(), name: "Nothing Ear Note")
         XCTAssertTrue(device.connectionStatus == .connecting)
-        await fulfillment(of: [currentAction], timeout: 1)
-    }
+        device.completeCommunicationSetup(enableNotifications: {}, beginHandshake: { handshakeCount += 1 })
+        XCTAssertEqual(handshakeCount, 0)
 
-    @MainActor
-    func testModelOverrideCannotEnableUnverifiedControl() {
-        var errors = 0
-        let device = Device(callback(onError: { error in
-            if case .unsupportedOperation = error { errors += 1 }
-        }), initializesBluetooth: false)
-
-        device.setEffectiveModelOverride(.earNote)
-
-        XCTAssertEqual(errors, 1)
+        device.completeNotificationSubscription(isNotifying: true)
+        XCTAssertEqual(handshakeCount, 1)
         XCTAssertNil(device.deviceInfo)
     }
 
@@ -257,16 +229,13 @@ final class NothingEarNoteTests: XCTestCase {
         throw XCTSkip("Essential provides Ear (note) custom EQ band specifications; device requests and responses have not been captured.")
     }
 
-    private func callback(
-        onConnect: @escaping (Result<DeviceInfo, Error>) -> Void = { _ in },
-        onError: @escaping (ConnectionError) -> Void = { _ in }
-    ) -> Callback {
+    private func callback(onConnect: @escaping (Result<DeviceInfo, Error>) -> Void) -> Callback {
         Callback(
             onDiscover: { _ in }, onConnect: onConnect, onDisconnect: { _ in },
             onUpdateBattery: { _ in }, onUpdateANCMode: { _ in },
             onUpdateSpatialAudio: { _ in }, onUpdateEnhancedBass: { _ in },
             onUpdateEQPreset: { _ in }, onUpdateDeviceSettings: { _ in },
-            onUpdateRingBuds: { _ in }, onError: onError
+            onUpdateRingBuds: { _ in }, onError: { _ in }
         )
     }
 }

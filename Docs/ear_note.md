@@ -6,7 +6,7 @@
 - **Bluetooth Name**: `Nothing Ear Note`
 - **Accepted Name Alias**: `Nothing Ear (note)`
 - **Library Model**: `.earNote`
-- **Support Status**: Model identification and audio command codecs. Direct connection is unavailable.
+- **Support Status**: Experimental Bluetooth support. Connection has not been tested on hardware.
 
 ## Evidence from Nothing X 3.10.6
 
@@ -48,8 +48,7 @@ The profile enables GATT over BR/EDR and names the iAP2 protocol
 `com.napkin.protocol`. Essential's Android BLE connector uses the same `FD90`
 service UUID as this package. Its newer firmware entries enable BLE
 authentication starting at `1.0.1.39`. Essential's BLE path gates commands on
-authentication and handles the charging case separately. The package needs a
-verified connection path for B191 before it can send audio control commands.
+authentication and handles the charging case separately.
 
 ## Implemented Audio Controls
 
@@ -76,15 +75,7 @@ B191-specific settings and write path are verified.
 
 ## Connection Status
 
-- The capability flags expose B191's audio profile. `supportsBluetoothControl`
-  is `false` because the library does not establish an Ear (note) control session.
-- A connection attempt with a recognized Ear (note) name reports
-  `onConnect(.failure(ConnectionError.unsupportedOperation))` before opening a
-  session or sending a handshake. Existing connections are preserved.
-- Automatic connection skips recognized Ear (note) devices.
-- Selecting `.earNote` as a model override reports `.unsupportedOperation`.
-
-To enable direct controls, the package needs to establish and verify a supported
-connection path on physical Ear (note) hardware. Hardware response tests remain
-skipped until captures are available. APK-derived frames and the packaged default
-gesture payload are identified separately in `NothingEarNoteTests.swift`.
+`Device.connect(to:)` attempts the standard Core Bluetooth handshake for Ear (note).
+The package does not implement Essential's BLE authentication, so setup may fail
+on firmware that requires it. Hardware response tests remain skipped until
+captures are available.

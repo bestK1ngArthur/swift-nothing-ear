@@ -1,14 +1,11 @@
 import Foundation
 
-/// Known Nothing and CMF audio device models.
-/// Capability flags describe a model's features. Check `supportsBluetoothControl`
-/// before offering controls that require a connection through this package.
+/// Supported Nothing and CMF audio device models
 public enum DeviceModel: Sendable, Equatable {
     case ear1(Ear1)                       // Nothing Ear (1)
     case ear2(Ear2)                       // Nothing Ear (2)
     case ear3(Ear3)                       // Nothing Ear (3)
     case ear3A(Ear3A)                     // Nothing Ear (3a)
-    /// Covers the Essential audio profile. Connecting through `Device` is unavailable.
     case earNote                         // Nothing Ear (note)
     case earStick                         // Nothing Ear (stick)
     case earOpen(EarOpen)                 // Nothing Ear (open)
@@ -244,12 +241,6 @@ extension DeviceModel {
 // MARK: Capabilities
 
 extension DeviceModel {
-
-    /// Whether `Device` can establish a control session for this model.
-    /// Ear (note) exposes its audio capabilities separately from connection support.
-    public var supportsBluetoothControl: Bool {
-        self != .earNote
-    }
 
     public var supportsNoiseCancellation: Bool {
         NoiseCancellationMode.isSupported(by: self)
