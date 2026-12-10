@@ -33,6 +33,7 @@ extension EnhancedBass: DeviceCapability {
                  .cmfSpeakerM:
                 true
             case .ear1,
+                 .earNote,
                  .ear2,
                  .ear3A,
                  .earStick,

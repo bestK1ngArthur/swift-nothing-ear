@@ -86,6 +86,7 @@ public final class Device: NSObject {
     public private(set) var deviceSettings: DeviceSettings?
 
     public private(set) var battery: Battery?
+    private var batterySessionGeneration: UInt64?
     public private(set) var ancMode: NoiseCancellationMode?
     public private(set) var enhancedBass: EnhancedBass?
     public private(set) var eqPreset: EQPreset?
@@ -227,7 +228,9 @@ extension Device {
         let connectedPeripherals = centralManager.retrieveConnectedPeripherals(withServices: [fastPairUUID])
             + pairedSpeakers
 
-        guard let peripheral = connectedPeripherals.first else {
+        guard let peripheral = connectedPeripherals.first(where: {
+            DeviceModel.getModel(for: $0.name ?? "", serialNumber: "")?.supportsBluetoothControl != false
+        }) else {
             return false
         }
 
@@ -257,13 +260,19 @@ extension Device {
             return
         }
 
+        guard beginConnectionSession(for: peripheral.identifier, name: peripheral.name) else { return }
         stopScanning()
-        beginConnectionSession(for: peripheral.identifier, name: peripheral.name)
         connectedPeripheral = peripheral
         centralManager.connect(peripheral, options: nil)
     }
 
-    func beginConnectionSession(for peripheralIdentifier: UUID, name: String?) {
+    @discardableResult
+    func beginConnectionSession(for peripheralIdentifier: UUID, name: String?) -> Bool {
+        if DeviceModel.getModel(for: name ?? "", serialNumber: "")?.supportsBluetoothControl == false {
+            // Recognition alone must not start an unverified control handshake.
+            callback.onConnect(.failure(ConnectionError.unsupportedOperation))
+            return false
+        }
         resetSessionState()
         sessionPeripheralIdentifier = peripheralIdentifier
         sessionPeripheralName = name
@@ -272,6 +281,7 @@ extension Device {
             Logger.bluetooth.warning("⏱️ Initial setup timed out")
             device.failInitialSetup(.timeout)
         }
+        return true
     }
 
     public func disconnect() {
@@ -284,6 +294,10 @@ extension Device {
     /// correct device detection should store that selection themselves and
     /// reapply it after reconnecting.
     public func setEffectiveModelOverride(_ model: DeviceModel) {
+        guard model.supportsBluetoothControl else {
+            callback.onError(.unsupportedOperation)
+            return
+        }
         updateDeviceInfo { deviceInfo in
             deviceInfo.model = model
         }
@@ -356,7 +370,7 @@ extension Device {
             }
 
             isAdvancedEQEnabled = true
-            sendRequest(.setAdvancedEQ(true, operationID: nextOperationID()))
+            sendRequest(.setAdvancedEQ(true, for: deviceInfo.model, operationID: nextOperationID()))
             return
         }
 
@@ -368,7 +382,7 @@ extension Device {
         if supportsAdvancedEQ {
             // Leave advanced EQ before applying a preset.
             isAdvancedEQEnabled = false
-            sendRequest(.setAdvancedEQ(false, operationID: nextOperationID()))
+            sendRequest(.setAdvancedEQ(false, for: deviceInfo.model, operationID: nextOperationID()))
         }
 
         sendRequest(request)
@@ -391,6 +405,7 @@ extension Device {
         let request = BluetoothRequest.setCustomEQPreset(
             preset,
             specs: deviceInfo.model.eqPresetCustomSpecs,
+            for: deviceInfo.model,
             operationID: nextOperationID()
         )
         sendRequest(request)
@@ -432,6 +447,7 @@ extension Device {
         sendRequest(
             .setLowLatency(
                 isEnabled,
+                for: deviceInfo.model,
                 operationID: nextOperationID()
             )
         )
@@ -517,7 +533,9 @@ extension Device {
             return
         }
 
-        guard !deviceInfo.model.isSpeaker || ringBuds.bud == .unibody else {
+        let model = deviceInfo.model
+        guard (!model.isSpeaker || ringBuds.bud == .unibody),
+              (model != .earNote || ringBuds.bud != .unibody) else {
             callback.onError(.unsupportedOperation)
             return
         }
@@ -994,6 +1012,10 @@ extension Device {
     }
 
     private func sendRequest(_ request: BluetoothRequest) {
+        guard deviceInfo?.model.supportsBluetoothControl != false else {
+            callback.onError(.unsupportedOperation)
+            return
+        }
         guard
             let connectedPeripheral,
             let writeCharacteristic
@@ -1058,8 +1080,10 @@ extension Device {
 
             case BluetoothCommand.Response.batteryA,
                 BluetoothCommand.Response.batteryB:
-                if let deviceInfo, let battery = response.parseBattery(model: deviceInfo.model) {
+                let previous = batterySessionGeneration == sessionGeneration ? battery : nil
+                if let deviceInfo, let battery = response.parseBattery(model: deviceInfo.model, previous: previous) {
                     self.battery = battery
+                    batterySessionGeneration = sessionGeneration
                     callback.onUpdateBattery(battery)
 
                     let batteryDescription: String
@@ -1077,7 +1101,7 @@ extension Device {
             case BluetoothCommand.Response.ancA,
                 BluetoothCommand.Response.ancB,
                 BluetoothCommand.Response.ancC:
-                if let ancMode = response.parseANCMode() {
+                if let ancMode = response.parseANCMode(for: deviceInfo?.model) {
                     self.ancMode = ancMode
                     callback.onUpdateNoiseCancellation(ancMode)
                     Logger.parsing.info("🔇 Parsed ANC mode: \(String(describing: ancMode), privacy: .public)")
@@ -1152,7 +1176,7 @@ extension Device {
                 }
 
             case BluetoothCommand.Response.gesture:
-                let gestures = response.parseGestures()
+                let gestures = response.parseGestures(for: deviceInfo?.model)
                 if !gestures.isEmpty {
                     Logger.parsing.info("👆 Parsed gestures: \(gestures.count, privacy: .public) gesture(s)")
                 } else {
@@ -1167,6 +1191,8 @@ extension Device {
                 }
 
             case BluetoothCommand.Response.ringBuds:
+                // Essential logs Ear (note)'s Find My reply without decoding a state.
+                guard deviceInfo?.model != .earNote else { return }
                 if let ringBuds = response.parseRingBuds() {
                     self.ringBuds = ringBuds
                     callback.onUpdateRingBuds(ringBuds)

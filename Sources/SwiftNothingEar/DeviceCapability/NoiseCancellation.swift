@@ -87,6 +87,7 @@ extension NoiseCancellationMode: DeviceCapability {
                  .ear2,
                  .ear3,
                  .ear3A,
+                 .earNote,
                  .ear,
                  .earA,
                  .headphone1,
